@@ -21,11 +21,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/neo4j/neo4j-go-driver/v6/neo4j/internal/errorutil"
 	. "github.com/neo4j/neo4j-go-driver/v6/neo4j/internal/testutil"
 )
 
@@ -80,7 +83,7 @@ func TestDechunker(t *testing.T) {
 		go func() {
 			AssertWriteSucceeds(t, cli, str.Bytes())
 		}()
-		buf, msgBuf, err = dechunkMessage(context.Background(), serv, buf, -1)
+		buf, msgBuf, err = dechunkMessage(context.Background(), socket(serv), buf, -1)
 		AssertNoError(t, err)
 		AssertLen(t, msgBuf, int(msg.size))
 		// Check content of buffer
@@ -105,48 +108,172 @@ func TestDechunker(t *testing.T) {
 	}
 }
 
-func TestDechunkerWithTimeout(ot *testing.T) {
+func TestDechunkerWithTimeout(outer *testing.T) {
 	timeout := time.Millisecond * 600
 
-	ot.Run("Resets connection deadline upon successful reads", func(t *testing.T) {
-		serv, cli := net.Pipe()
-		defer closePipe(ot, serv, cli)
-		go func() {
-			time.Sleep(timeout / 2)
-			AssertWriteSucceeds(t, cli, []byte{0x00, 0x00})
-			time.Sleep(2 * timeout / 3)
-			AssertWriteSucceeds(t, cli, []byte{0x00, 0x02, 0xCA, 0xFE})
-			time.Sleep(timeout / 2)
-			AssertWriteSucceeds(t, cli, []byte{0x00, 0x00})
-		}()
-		buffer := make([]byte, 2)
-		_, _, err := dechunkMessage(context.Background(), serv, buffer, timeout)
+	transports := map[string]func(net.Conn) io.Reader{
+		"over a pipe":              func(conn net.Conn) io.Reader { return conn },
+		"over a socket connection": func(conn net.Conn) io.Reader { return socket(conn) },
+	}
+	for name, transport := range transports {
+		outer.Run(name, func(ot *testing.T) {
+			ot.Run("Resets connection deadline upon successful reads", func(t *testing.T) {
+				serv, cli := net.Pipe()
+				defer closePipe(ot, serv, cli)
+				go func() {
+					time.Sleep(timeout / 2)
+					AssertWriteSucceeds(t, cli, []byte{0x00, 0x00})
+					time.Sleep(2 * timeout / 3)
+					AssertWriteSucceeds(t, cli, []byte{0x00, 0x02, 0xCA, 0xFE})
+					time.Sleep(timeout / 2)
+					AssertWriteSucceeds(t, cli, []byte{0x00, 0x00})
+				}()
+				buffer := make([]byte, 2)
+				_, _, err := dechunkMessage(context.Background(), transport(serv), buffer, timeout)
+				AssertNoError(t, err)
+				AssertTrue(t, reflect.DeepEqual(buffer, []byte{0xCA, 0xFE}))
+			})
+
+			ot.Run("Fails when connection deadline is reached", func(t *testing.T) {
+				serv, cli := net.Pipe()
+				defer closePipe(ot, serv, cli)
+
+				_, err := dechunkWithin(t, context.Background(), transport(serv), timeout)
+
+				assertReadTimeout(t, err)
+			})
+
+			ot.Run("Fails when a chunk arrives slower than the connection deadline", func(t *testing.T) {
+				serv, cli := net.Pipe()
+				defer closePipe(ot, serv, cli)
+				go func() {
+					_, _ = cli.Write([]byte{0x00, 0x04})
+					for _, b := range []byte{0xCA, 0xFE, 0xBA, 0xBE} {
+						time.Sleep(timeout / 3)
+						_, _ = cli.Write([]byte{b})
+					}
+					_, _ = cli.Write([]byte{0x00, 0x00})
+				}()
+
+				_, err := dechunkWithin(t, context.Background(), transport(serv), timeout)
+
+				assertReadTimeout(t, err)
+			})
+
+			ot.Run("Fails when connection deadline is reached via context", func(t *testing.T) {
+				serv, cli := net.Pipe()
+				defer closePipe(ot, serv, cli)
+				ctx, cancelFunc := context.WithTimeout(context.Background(), timeout)
+				defer cancelFunc()
+
+				_, err := dechunkWithin(t, ctx, transport(serv), -1)
+
+				assertReadTimeout(t, err)
+			})
+		})
+	}
+}
+
+func TestDechunkerCancel(outer *testing.T) {
+	outer.Run("a cancel is seen when the message is already buffered", func(t *testing.T) {
+		c, _ := scripted(t, pendingRead{bytes: append(frame("first"), frame("second")...)})
+		ctx, cancel := context.WithCancel(context.Background())
+		msg, err := dechunkWithin(t, ctx, c, -1)
 		AssertNoError(t, err)
-		AssertTrue(t, reflect.DeepEqual(buffer, []byte{0xCA, 0xFE}))
+		AssertStringEqual(t, string(msg), "first")
+		cancel()
+		_, err = dechunkWithin(t, ctx, c, -1)
+		var canceled *errorutil.ConnectionReadCanceled
+		AssertTrue(t, errors.As(err, &canceled))
 	})
 
-	ot.Run("Fails when connection deadline is reached", func(t *testing.T) {
-		serv, cli := net.Pipe()
-		defer closePipe(ot, serv, cli)
+	for name, readTimeout := range map[string]time.Duration{"without hint": -1, "with hint": time.Hour} {
+		outer.Run(name, func(ot *testing.T) {
+			ot.Run("a cancel interrupts a read waiting on the socket", func(t *testing.T) {
+				c, _ := scripted(t)
+				ctx, cancel := context.WithCancel(context.Background())
+				time.AfterFunc(50*time.Millisecond, cancel)
+				_, err := dechunkWithin(t, ctx, c, readTimeout)
+				var canceled *errorutil.ConnectionReadCanceled
+				AssertTrue(t, errors.As(err, &canceled))
+			})
 
-		_, _, err := dechunkMessage(context.Background(), serv, nil, timeout)
+			ot.Run("close interrupts a read waiting on the socket", func(t *testing.T) {
+				c, _ := scripted(t)
+				time.AfterFunc(50*time.Millisecond, func() { _ = c.Close() })
+				_, err := dechunkWithin(t, context.Background(), c, readTimeout)
+				AssertTrue(t, errors.Is(err, net.ErrClosed))
+			})
+		})
+	}
+}
 
-		AssertError(t, err)
-		AssertStringContain(t, err.Error(), "context deadline exceeded")
-	})
+func TestDechunkerAllocations(t *testing.T) {
+	const runs = 50
+	deadline, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	cases := map[string]struct {
+		ctx         context.Context
+		readTimeout time.Duration
+	}{
+		"hint":              {context.Background(), time.Hour},
+		"deadline":          {deadline, -1},
+		"hint and deadline": {deadline, time.Hour},
+	}
+	// One socket read holds every message, so no read waits.
+	c, _ := scripted(t, pendingRead{bytes: bytes.Repeat(frame("record"), (len(cases)+1)*(runs+1))})
+	buf := make([]byte, 64)
+	allocs := func(ctx context.Context, readTimeout time.Duration) float64 {
+		return testing.AllocsPerRun(runs, func() {
+			var err error
+			buf, _, err = dechunkMessage(ctx, c, buf, readTimeout)
+			AssertNoError(t, err)
+		})
+	}
 
-	ot.Run("Fails when connection deadline is reached via context", func(t *testing.T) {
-		serv, cli := net.Pipe()
-		defer closePipe(ot, serv, cli)
-		ctx, cancelFunc := context.WithTimeout(context.Background(), timeout)
-		defer cancelFunc()
+	plain := allocs(context.Background(), -1)
+	for name, test := range cases {
+		if got := allocs(test.ctx, test.readTimeout); got > plain {
+			t.Errorf("%s: %v allocations per buffered message, want at most %v", name, got, plain)
+		}
+	}
+}
 
-		_, _, err := dechunkMessage(ctx, serv, nil, -1)
+func frame(payload string) []byte {
+	msg := []byte{0x00, 0x00}
+	binary.BigEndian.PutUint16(msg, uint16(len(payload)))
+	msg = append(msg, payload...)
+	return append(msg, 0x00, 0x00)
+}
 
-		AssertError(t, err)
-		AssertStringContain(t, err.Error(), "context deadline exceeded")
-	})
+// dechunkWithin fails the test instead of hanging when a read never returns.
+func dechunkWithin(t *testing.T, ctx context.Context, conn io.Reader, readTimeout time.Duration) ([]byte, error) {
+	t.Helper()
+	type result struct {
+		msg []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, msg, err := dechunkMessage(ctx, conn, nil, readTimeout)
+		done <- result{msg, err}
+	}()
+	select {
+	case got := <-done:
+		return got.msg, got.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("read blocked")
+		return nil, nil
+	}
+}
 
+func assertReadTimeout(t *testing.T, err error) {
+	t.Helper()
+	var timeout *errorutil.ConnectionReadTimeout
+	if !errors.As(err, &timeout) {
+		t.Fatalf("got %v, want a ConnectionReadTimeout", err)
+	}
+	AssertTrue(t, errors.Is(timeout.Err, context.DeadlineExceeded))
 }
 
 func closePipe(t *testing.T, srv, cli net.Conn) {
