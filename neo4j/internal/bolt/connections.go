@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/db"
 	idb "github.com/neo4j/neo4j-go-driver/v5/neo4j/internal/db"
@@ -66,6 +67,62 @@ func (c *socketConnection) Read(p []byte) (int, error) {
 	}
 	c.wantRead <- struct{}{}
 	return n, read.err
+}
+
+// readFull is io.ReadFull that also stops on ctx, Close, or timeout.
+func (c *socketConnection) readFull(ctx context.Context, p []byte, timeout time.Duration) (int, error) {
+	var timer *time.Timer
+	var expired <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	n := 0
+	for n < len(p) {
+		select {
+		case <-c.done:
+			return n, net.ErrClosed
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return n, ctx.Err()
+		default:
+		}
+		var read pendingRead
+		select {
+		case read = <-c.pending:
+		default:
+			if timeout >= 0 && timer == nil {
+				timer = time.NewTimer(timeout)
+				expired = timer.C
+			}
+			select {
+			case read = <-c.pending:
+			case <-c.done:
+				return n, net.ErrClosed
+			case <-ctx.Done():
+				return n, ctx.Err()
+			case <-expired:
+				return n, context.DeadlineExceeded
+			}
+		}
+		taken := copy(p[n:], read.bytes)
+		n += taken
+		if taken < len(read.bytes) {
+			c.pending <- pendingRead{bytes: read.bytes[taken:], err: read.err}
+			return n, nil
+		}
+		c.wantRead <- struct{}{}
+		if read.err != nil && n < len(p) {
+			if read.err == io.EOF && n > 0 {
+				return n, io.ErrUnexpectedEOF
+			}
+			return n, read.err
+		}
+	}
+	return n, nil
 }
 
 func (c *socketConnection) Close() error {
