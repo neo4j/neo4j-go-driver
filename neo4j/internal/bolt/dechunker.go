@@ -30,24 +30,15 @@ import (
 // dechunkMessage takes a buffer to be reused and returns the reusable buffer
 // (might have been reallocated to handle growth), the message buffer and
 // error.
-// Reads will race against the provided context ctx
-// If the server provides the connection read timeout hint readTimeout, a new context will be created from that timeout
-// and the user-provided context ctx before every read
+// Each read stops on ctx or the readTimeout hint.
 func dechunkMessage(ctx context.Context, conn io.Reader, msgBuf []byte, readTimeout time.Duration) ([]byte, []byte, error) {
 
 	sizeBuf := []byte{0x00, 0x00}
 	off := 0
 
-	reader := rio.NewRacingReader(conn)
-
 	for {
-		updatedCtx, cancelFunc := newContext(ctx, readTimeout)
-		_, err := reader.ReadFull(updatedCtx, sizeBuf)
-		if err != nil {
+		if err := readFull(ctx, conn, sizeBuf, readTimeout); err != nil {
 			return msgBuf, nil, processReadError(err, ctx, readTimeout)
-		}
-		if cancelFunc != nil { // reading has been completed, time to release the context
-			cancelFunc()
 		}
 		chunkSize := int(binary.BigEndian.Uint16(sizeBuf))
 		if chunkSize == 0 {
@@ -65,24 +56,25 @@ func dechunkMessage(ctx context.Context, conn io.Reader, msgBuf []byte, readTime
 			msgBuf = newMsgBuf
 		}
 		// Read the chunk into buffer
-		updatedCtx, cancelFunc = newContext(ctx, readTimeout)
-		_, err = reader.ReadFull(updatedCtx, msgBuf[off:(off+chunkSize)])
-		if err != nil {
+		if err := readFull(ctx, conn, msgBuf[off:(off+chunkSize)], readTimeout); err != nil {
 			return msgBuf, nil, processReadError(err, ctx, readTimeout)
-		}
-		if cancelFunc != nil { // reading has been completed, time to release the context
-			cancelFunc()
 		}
 		off += chunkSize
 	}
 }
 
-// newContext computes a new context and cancel function if a readTimeout is set
-func newContext(ctx context.Context, readTimeout time.Duration) (context.Context, context.CancelFunc) {
-	if readTimeout >= 0 {
-		return context.WithTimeout(ctx, readTimeout)
+func readFull(ctx context.Context, conn io.Reader, buf []byte, readTimeout time.Duration) error {
+	if socket, ok := conn.(*socketConnection); ok {
+		_, err := socket.readFull(ctx, buf, readTimeout)
+		return err
 	}
-	return ctx, nil
+	if readTimeout >= 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, readTimeout)
+		defer cancel()
+	}
+	_, err := rio.NewRacingReader(conn).ReadFull(ctx, buf)
+	return err
 }
 
 func processReadError(err error, ctx context.Context, readTimeout time.Duration) error {
