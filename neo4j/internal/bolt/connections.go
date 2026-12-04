@@ -83,6 +83,9 @@ func (c *socketConnection) readFull(ctx context.Context, p []byte, timeout time.
 		select {
 		case <-c.done:
 			return n, net.ErrClosed
+		default:
+		}
+		select {
 		case <-ctx.Done():
 			return n, ctx.Err()
 		default:
