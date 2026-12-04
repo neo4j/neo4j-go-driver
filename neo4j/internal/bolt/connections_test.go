@@ -19,6 +19,7 @@ package bolt
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -271,19 +272,27 @@ func TestSocketConnectionRead(outer *testing.T) {
 		AssertError(t, err)
 	})
 
-	outer.Run("read after close errors even when bytes were waiting", func(t *testing.T) {
-		// Asserting it always errors takes more than one attempt.
-		for i := 0; i < 50; i++ {
-			c, fake := scripted(t, pendingRead{bytes: []byte("xy")})
-			awaitDelivered(t, fake)
-			AssertNoError(t, c.Close())
-			n, err := c.Read(make([]byte, 8))
-			if !errors.Is(err, net.ErrClosed) {
-				t.Fatalf("read %d bytes and got %v, want %v", n, err, net.ErrClosed)
+	reads := map[string]func(*socketConnection, []byte) (int, error){
+		"Read": (*socketConnection).Read,
+		"readFull": func(c *socketConnection, p []byte) (int, error) {
+			return c.readFull(context.Background(), p, -1)
+		},
+	}
+	for name, read := range reads {
+		outer.Run(name+" after close errors even when bytes were waiting", func(t *testing.T) {
+			// Asserting it always errors takes more than one attempt.
+			for i := 0; i < 50; i++ {
+				c, fake := scripted(t, pendingRead{bytes: []byte("xy")})
+				awaitDelivered(t, fake)
+				AssertNoError(t, c.Close())
+				n, err := read(c, make([]byte, 8))
+				if !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("read %d bytes and got %v, want %v", n, err, net.ErrClosed)
+				}
+				AssertIntEqual(t, n, 0)
 			}
-			AssertIntEqual(t, n, 0)
-		}
-	})
+		})
+	}
 }
 
 func TestSocketConnectionEmptyRead(t *testing.T) {
@@ -291,6 +300,37 @@ func TestSocketConnectionEmptyRead(t *testing.T) {
 	c, fake := scripted(t, pendingRead{})
 	awaitDelivered(t, fake)
 	pollAlive(t, c)
+}
+
+func TestSocketConnectionReadFull(outer *testing.T) {
+	boom := errors.New("boom")
+	cases := map[string]struct {
+		reads []pendingRead
+		sizes []int
+	}{
+		"fills across several socket reads": {[]pendingRead{{bytes: []byte("a")}, {}, {bytes: []byte("b")}}, []int{2}},
+		"leaves the rest for the next read": {[]pendingRead{{bytes: []byte("abc")}}, []int{2, 1}},
+		"drops an error once filled":        {[]pendingRead{{bytes: []byte("ab"), err: io.EOF}}, []int{2}},
+		"end of stream before any byte":     {[]pendingRead{{err: io.EOF}}, []int{2}},
+		"end of stream part way":            {[]pendingRead{{bytes: []byte("a"), err: io.EOF}}, []int{2}},
+		"another error part way":            {[]pendingRead{{bytes: []byte("a"), err: boom}}, []int{2}},
+	}
+	for name, test := range cases {
+		outer.Run(name+" like io.ReadFull", func(t *testing.T) {
+			c, _ := scripted(t, test.reads...)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			reference, _ := scripted(t, test.reads...)
+			for _, size := range test.sizes {
+				got, want := make([]byte, size), make([]byte, size)
+				n, err := c.readFull(ctx, got, -1)
+				wantN, wantErr := io.ReadFull(reference, want)
+				AssertIntEqual(t, n, wantN)
+				AssertStringEqual(t, string(got), string(want))
+				AssertTrue(t, errors.Is(err, wantErr))
+			}
+		})
+	}
 }
 
 func TestSocketConnectionReadBufferSize(outer *testing.T) {
