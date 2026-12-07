@@ -17,4 +17,4 @@
 
 package metadata
 
-const DriverVersion = "5.28.6"
+const DriverVersion = "5.28.7"
