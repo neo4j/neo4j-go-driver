@@ -31,7 +31,8 @@ import (
 // (might have been reallocated to handle growth), the message buffer and
 // error.
 // Each read stops on ctx or the readTimeout hint.
-func dechunkMessage(ctx context.Context, conn io.Reader, msgBuf []byte, readTimeout time.Duration) ([]byte, []byte, error) {
+// A message larger than maxMessageSize, when it is above 0, fails with a MessageTooLargeError before its chunk is read
+func dechunkMessage(ctx context.Context, conn io.Reader, msgBuf []byte, readTimeout time.Duration, maxMessageSize int) ([]byte, []byte, error) {
 
 	sizeBuf := []byte{0x00, 0x00}
 	off := 0
@@ -47,6 +48,10 @@ func dechunkMessage(ctx context.Context, conn io.Reader, msgBuf []byte, readTime
 			}
 			// Got a nop chunk
 			continue
+		}
+
+		if maxMessageSize > 0 && off+chunkSize > maxMessageSize {
+			return msgBuf, nil, &errorutil.MessageTooLargeError{MaxMessageSize: maxMessageSize}
 		}
 
 		// Need to expand buffer
